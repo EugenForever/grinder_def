@@ -1,0 +1,10 @@
+websocket-client>=1.7.0
+numpy>=1.21.0
+requests>=2.31.0
+pyperclip>=1.8.2
+aiohttp>=3.8.0
+pyqtgraph>=0.13.0
+PyQt5>=5.15.0
+pywin32>=305; sys_platform == 'win32'
+protobuf>=4.21.0
+curl_cffi>=0.5.10

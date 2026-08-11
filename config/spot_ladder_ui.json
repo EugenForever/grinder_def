@@ -1,0 +1,92 @@
+{
+    "volume_presets": [
+        10,
+        20,
+        50,
+        150,
+        200
+    ],
+    "bubble_size": 5,
+    "tape_spacing": 10,
+    "volume_weight": 27,
+    "row_height": 16,
+    "color_buy": "#1e9500",
+    "color_sell": "#a83535",
+    "color_bg": "#181818",
+    "color_mexc": "#00ff88",
+    "color_binance": "#F3BA2F",
+    "color_okx": "#ffffff",
+    "color_bybit": "#00aaff",
+    "color_gate": "#f78e1e",
+    "color_bitget": "#00f0ff",
+    "color_my_buy_border": "#00ff88",
+    "color_my_buy_bg": "#009f0d",
+    "color_my_sell_border": "#a26c16",
+    "color_my_sell_bg": "#ff4a13",
+    "color_best_bid": "#09780d",
+    "color_best_ask": "#792525",
+    "link_group": "001",
+    "collapse_btn_width": 60,
+    "collapse_btn_height": 15,
+    "density_top_pct": 1,
+    "density_book_multiplier": 2.0,
+    "hotkeys": {
+        "cancel_all": {
+            "key": 70,
+            "native": 70
+        },
+        "market_buy": {
+            "key": 16777235,
+            "native": 38
+        },
+        "market_sell": {
+            "key": 16777237,
+            "native": 40
+        },
+        "close_position": {
+            "key": 88,
+            "native": 88
+        },
+        "recenter": {
+            "key": 16777248,
+            "native": 16
+        },
+        "tokens": {
+            "key": 81,
+            "native": 81
+        },
+        "scale": {
+            "key": 72,
+            "native": 72
+        },
+        "sl_tp": {
+            "key": 84,
+            "native": 84
+        },
+        "pendings": {
+            "key": 89,
+            "native": 89
+        }
+    },
+    "splitter_sizes": [
+        76,
+        395,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        165
+    ],
+    "is_exchanges_collapsed": false,
+    "is_vol_collapsed": true,
+    "cluster_bar_width": 75,
+    "multi_tape_enabled": true,
+    "multi_tape_mode": "Independent",
+    "hidden_tapes": [],
+    "tape_volume_power": 0.4,
+    "tape_anim_speed": 0.7,
+    "tape_adaptive_sizing": true
+}

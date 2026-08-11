@@ -1,0 +1,9 @@
+{
+  "bg": "#000000",
+  "fg": "#ffffff",
+  "accent": "#0f0f0f",
+  "hover": "#1a1a1a",
+  "low_spread": "#2d5a2d",
+  "medium_spread": "#8b6914",
+  "high_spread": "#8b3a3a"
+}

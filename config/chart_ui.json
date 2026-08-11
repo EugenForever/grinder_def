@@ -1,0 +1,10 @@
+{
+  "display": {
+    "show_names": false,
+    "label_stacking": false
+  },
+  "colors": {
+    "bybit_spot": "#003653",
+    "background": "#171717"
+  }
+}

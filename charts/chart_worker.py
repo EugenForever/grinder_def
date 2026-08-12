@@ -1344,6 +1344,12 @@ class TokenChart(QtWidgets.QMainWindow):
         self._last_candle_item.setZValue(25)
         self._plot_widget.addItem(self._last_candle_item)
 
+        # Timer to update the forming last candle at ~10Hz (cheap paint)
+        self._last_candle_update_timer = QtCore.QTimer(self)
+        self._last_candle_update_timer.setInterval(100)  # 100 ms -> 10 Hz
+        self._last_candle_update_timer.timeout.connect(lambda: self._last_candle_item.update() if self._candlestick_mode else None)
+        self._last_candle_update_timer.start()
+
         self._chart_mode_button = pg.TextItem(anchor=(0, 1), html=self._chart_mode_html())
         self._chart_mode_button.setZValue(102)
         self._plot_widget.addItem(self._chart_mode_button, ignoreBounds=True)

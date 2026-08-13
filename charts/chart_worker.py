@@ -479,6 +479,501 @@ class PriceCurve:
         self._dirty = True
 
 
+class CandleSeries:
+    PREFERRED_PRICE_KEYS = (
+        "mexc",
+        "binance",
+        "bybit",
+        "okx",
+        "gate",
+        "bitget",
+        "bingx",
+        "dex",
+    )
+
+    def __init__(self, max_candles: int = 50000, base_interval: int = 1, preferred_keys: Optional[List[str]] = None):
+        self.base_interval = base_interval
+        self.max_candles = max_candles
+        self.preferred_keys = list(preferred_keys) if preferred_keys is not None else list(self.PREFERRED_PRICE_KEYS)
+
+        cap = max(max_candles, 10000)
+        self.timestamps = np.zeros(cap, dtype=np.float64)
+        self.open = np.zeros(cap, dtype=np.float64)
+        self.high = np.zeros(cap, dtype=np.float64)
+        self.low = np.zeros(cap, dtype=np.float64)
+        self.close = np.zeros(cap, dtype=np.float64)
+        self.volume = np.zeros(cap, dtype=np.float64)
+        self.count = 0
+
+        self._current_bucket: Optional[float] = None
+        self._current_open: float = float('nan')
+        self._current_high: float = float('nan')
+        self._current_low: float = float('nan')
+        self._current_close: float = float('nan')
+        self._current_volume: float = 0.0
+
+        self._timeframe_cache: Dict[int, tuple] = {}
+        self._dirty = False
+
+    def _ensure_capacity(self, needed: int) -> None:
+        current_cap = len(self.timestamps)
+        if current_cap < needed:
+            new_cap = max(needed, current_cap * 2)
+            self.timestamps = np.resize(self.timestamps, new_cap)
+            self.open = np.resize(self.open, new_cap)
+            self.high = np.resize(self.high, new_cap)
+            self.low = np.resize(self.low, new_cap)
+            self.close = np.resize(self.close, new_cap)
+            self.volume = np.resize(self.volume, new_cap)
+
+    def _invalidate_cache(self) -> None:
+        self._timeframe_cache.clear()
+        self._dirty = True
+
+    def _trim(self) -> None:
+        if self.count > self.max_candles:
+            excess = self.count - self.max_candles
+            self.timestamps[:-excess] = self.timestamps[excess:self.count]
+            self.open[:-excess] = self.open[excess:self.count]
+            self.high[:-excess] = self.high[excess:self.count]
+            self.low[:-excess] = self.low[excess:self.count]
+            self.close[:-excess] = self.close[excess:self.count]
+            self.volume[:-excess] = self.volume[excess:self.count]
+            self.count = self.max_candles
+
+    def _close_current_bucket(self) -> None:
+        if self._current_bucket is None or not math.isfinite(self._current_open):
+            self._reset_current_bucket()
+            return
+
+        self._ensure_capacity(self.count + 1)
+        idx = self.count
+        self.timestamps[idx] = self._current_bucket
+        self.open[idx] = self._current_open
+        self.high[idx] = self._current_high
+        self.low[idx] = self._current_low
+        self.close[idx] = self._current_close
+        self.volume[idx] = self._current_volume
+        self.count += 1
+        self._invalidate_cache()
+        self._trim()
+        self._reset_current_bucket()
+
+    def _reset_current_bucket(self) -> None:
+        self._current_bucket = None
+        self._current_open = float('nan')
+        self._current_high = float('nan')
+        self._current_low = float('nan')
+        self._current_close = float('nan')
+        self._current_volume = 0.0
+
+    def _bucket_for_timestamp(self, timestamp: float) -> float:
+        return float(int(timestamp // self.base_interval) * self.base_interval)
+
+    def append_price(self, timestamp: float, price: float, volume: float = 0.0) -> bool:
+        if not math.isfinite(price) or timestamp < 1000000000:
+            return False
+
+        bucket = self._bucket_for_timestamp(timestamp)
+        if self._current_bucket is None:
+            self._current_bucket = bucket
+            self._current_open = self._current_high = self._current_low = self._current_close = float(price)
+            self._current_volume = float(volume)
+            return False
+
+        if bucket == self._current_bucket:
+            self._current_high = max(self._current_high, price)
+            self._current_low = min(self._current_low, price)
+            self._current_close = price
+            self._current_volume += float(volume)
+            return False
+
+        if bucket > self._current_bucket:
+            self._close_current_bucket()
+            self._current_bucket = bucket
+            self._current_open = self._current_high = self._current_low = self._current_close = float(price)
+            self._current_volume = float(volume)
+            return True
+
+        return False
+
+    def clear(self) -> None:
+        self.count = 0
+        self._invalidate_cache()
+        self._reset_current_bucket()
+
+    def load_prices(self, timestamps: List[float], values: List[float], volumes: Optional[List[float]] = None) -> None:
+        if not timestamps or not values:
+            return
+
+        self.clear()
+        if volumes is None:
+            volumes = [0.0] * len(values)
+
+        sorted_pts = sorted(zip(timestamps, values, volumes), key=lambda item: item[0])
+
+        for ts, val, vol in sorted_pts:
+            self.append_price(ts, val, vol)
+
+        self._close_current_bucket()
+
+    def select_price(self, prices: Dict[str, float]) -> Optional[float]:
+        for key in self.preferred_keys:
+            if key in prices and math.isfinite(prices[key]) and prices[key] > 0:
+                return float(prices[key])
+        for value in prices.values():
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(numeric) and numeric > 0:
+                return numeric
+        return None
+
+    def get_resampled(self, timeframe: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if timeframe == self.base_interval and self.count > 0:
+            return (
+                self.timestamps[:self.count].copy(),
+                self.open[:self.count].copy(),
+                self.high[:self.count].copy(),
+                self.low[:self.count].copy(),
+                self.close[:self.count].copy(),
+                self.volume[:self.count].copy(),
+            )
+
+        if timeframe in self._timeframe_cache and not self._dirty:
+            return self._timeframe_cache[timeframe]
+
+        if self.count == 0:
+            arrays = (
+                np.array([], dtype=np.float64),
+                np.array([], dtype=np.float64),
+                np.array([], dtype=np.float64),
+                np.array([], dtype=np.float64),
+                np.array([], dtype=np.float64),
+                np.array([], dtype=np.float64),
+            )
+            self._timeframe_cache[timeframe] = arrays
+            return arrays
+
+        ts = self.timestamps[:self.count]
+        opens = self.open[:self.count]
+        highs = self.high[:self.count]
+        lows = self.low[:self.count]
+        closes = self.close[:self.count]
+        volumes = self.volume[:self.count]
+
+        groups = (ts // timeframe).astype(np.int64)
+        unique_groups, start_idx, counts = np.unique(groups, return_index=True, return_counts=True)
+        ends = start_idx + counts - 1
+
+        resampled_ts = unique_groups.astype(np.float64) * timeframe
+        resampled_open = opens[start_idx].copy()
+        resampled_close = closes[ends].copy()
+        resampled_high = np.maximum.reduceat(highs, start_idx)
+        resampled_low = np.minimum.reduceat(lows, start_idx)
+        resampled_volume = np.add.reduceat(volumes, start_idx)
+
+        arrays = (
+            resampled_ts,
+            resampled_open,
+            resampled_high,
+            resampled_low,
+            resampled_close,
+            resampled_volume,
+        )
+        self._timeframe_cache[timeframe] = arrays
+        self._dirty = False
+        return arrays
+
+    def current_candle(self) -> Optional[tuple[float, float, float, float, float, float]]:
+        if self._current_bucket is None or not math.isfinite(self._current_open):
+            return None
+        return (
+            self._current_bucket,
+            self._current_open,
+            self._current_high,
+            self._current_low,
+            self._current_close,
+            self._current_volume,
+        )
+
+    def current_resampled_candle(self, timeframe: int) -> Optional[tuple[float, float, float, float, float, float]]:
+        current = self.current_candle()
+        if current is None:
+            return None
+
+        bucket, open_val, high_val, low_val, close_val, volume_val = current
+        if timeframe <= self.base_interval:
+            return current
+
+        group_start = float(int(bucket // timeframe) * timeframe)
+        if self.count == 0:
+            return (group_start, open_val, high_val, low_val, close_val, volume_val)
+
+        ts = self.timestamps[:self.count]
+        opens = self.open[:self.count]
+        highs = self.high[:self.count]
+        lows = self.low[:self.count]
+        closes = self.close[:self.count]
+        volumes = self.volume[:self.count]
+
+        within_group = (ts >= group_start) & (ts < bucket)
+        if not np.any(within_group):
+            return (group_start, open_val, high_val, low_val, close_val, volume_val)
+
+        group_open = float(opens[within_group][0])
+        group_high = float(max(highs[within_group].max(), high_val))
+        group_low = float(min(lows[within_group].min(), low_val))
+        group_volume = float(volumes[within_group].sum() + volume_val)
+        return (group_start, group_open, group_high, group_low, close_val, group_volume)
+
+    def has_data(self) -> bool:
+        return self.count > 0 or self._current_bucket is not None
+
+
+class HistoryCandlesItem(pg.GraphicsObject):
+    def __init__(self, candle_series: CandleSeries):
+        super().__init__()
+        self._series = candle_series
+        self._picture = QtGui.QPicture()
+        self._bounding_rect = QtCore.QRectF()
+        self._view_range = (0.0, 0.0)
+        self._timeframe = candle_series.base_interval
+        self._refresh_timer = QtCore.QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self.refresh)
+        self._needs_refresh = True
+
+    def boundingRect(self) -> QtCore.QRectF:
+        return self._bounding_rect
+
+    def paint(self, painter: QtGui.QPainter, option, widget) -> None:
+        if self._picture.isNull():
+            return
+        painter.drawPicture(0, 0, self._picture)
+
+    def set_timeframe(self, timeframe: int) -> None:
+        if self._timeframe != timeframe:
+            self._timeframe = timeframe
+            self._needs_refresh = True
+            self.schedule_refresh()
+
+    def set_visible_range(self, left: float, right: float) -> None:
+        if not math.isfinite(left) or not math.isfinite(right):
+            return
+        if abs(self._view_range[0] - left) > 1e-6 or abs(self._view_range[1] - right) > 1e-6:
+            self._view_range = (left, right)
+            self._needs_refresh = True
+            self.schedule_refresh()
+
+    def schedule_refresh(self) -> None:
+        if self._refresh_timer.isActive():
+            self._refresh_timer.stop()
+        self._refresh_timer.start(100)
+
+    def clear(self) -> None:
+        self._picture = QtGui.QPicture()
+        self._bounding_rect = QtCore.QRectF()
+        self._needs_refresh = False
+        self.update()
+
+    def mark_dirty(self) -> None:
+        self._needs_refresh = True
+        self.schedule_refresh()
+
+    def refresh(self) -> None:
+        if not self._needs_refresh:
+            return
+        self._needs_refresh = False
+        x_left, x_right = self._view_range
+        ts, opens, highs, lows, closes, volumes = self._series.get_resampled(self._timeframe)
+
+        if ts.size == 0:
+            self.clear()
+            return
+
+        if x_left >= x_right:
+            self.clear()
+            return
+
+        start_idx = np.searchsorted(ts, x_left, side='left')
+        end_idx = np.searchsorted(ts, x_right, side='right')
+        end_idx = min(end_idx, ts.size)
+        start_idx = max(0, start_idx)
+
+        if start_idx >= end_idx:
+            self.clear()
+            return
+
+        visible_count = end_idx - start_idx
+        if visible_count > 1200:
+            step = int(np.ceil(visible_count / 800.0))
+            rebuild_indices = list(range(start_idx, end_idx, step))
+            if rebuild_indices[-1] != end_idx - 1:
+                rebuild_indices.append(end_idx - 1)
+        else:
+            rebuild_indices = list(range(start_idx, end_idx))
+
+        visible_ts = ts[rebuild_indices]
+        visible_open = opens[rebuild_indices]
+        visible_high = highs[rebuild_indices]
+        visible_low = lows[rebuild_indices]
+        visible_close = closes[rebuild_indices]
+
+        if visible_ts.size > 1:
+            x_step = float(np.median(np.diff(visible_ts)))
+        else:
+            x_step = float(self._timeframe)
+        width = max(0.6 * x_step, 1.0)
+
+        pic = QtGui.QPicture()
+        painter = QtGui.QPainter(pic)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, False)
+
+        bg = self._get_background_color()
+        bull_color, bear_color = self._get_candle_colors()
+        bull_brush = QtGui.QBrush(bull_color)
+        bear_brush = QtGui.QBrush(bear_color)
+        wick_pen = QtGui.QPen(bull_color.lighter(120), 1)
+        body_pen = QtGui.QPen(bull_color.lighter(120), 1)
+
+        for x, o, h, l, c in zip(visible_ts, visible_open, visible_high, visible_low, visible_close):
+            if not all(math.isfinite(v) for v in (x, o, h, l, c)):
+                continue
+
+            color = bull_brush if c >= o else bear_brush
+            line_x = x
+            painter.setPen(wick_pen)
+            painter.drawLine(QtCore.QPointF(line_x, l), QtCore.QPointF(line_x, h))
+
+            top = max(o, c)
+            bottom = min(o, c)
+            height = top - bottom
+            painter.setPen(body_pen)
+            painter.setBrush(color)
+            if height < 1e-9:
+                painter.drawLine(QtCore.QPointF(line_x - width / 2.0, top), QtCore.QPointF(line_x + width / 2.0, top))
+            else:
+                rect = QtCore.QRectF(line_x - width / 2.0, top - height, width, height)
+                painter.drawRect(rect)
+
+        painter.end()
+
+        min_price = float(np.min(visible_low))
+        max_price = float(np.max(visible_high))
+        min_x = float(visible_ts[0] - width)
+        max_x = float(visible_ts[-1] + width)
+        rect = QtCore.QRectF(min_x, min_price, max_x - min_x, max_price - min_price)
+        if rect != self._bounding_rect:
+            self.prepareGeometryChange()
+            self._bounding_rect = rect
+
+        self._picture = pic
+        self.update()
+
+    def _get_background_color(self) -> QtGui.QColor:
+        try:
+            import config.settings as app_settings
+            bg = getattr(app_settings, 'CHART_BG_COLOR', None)
+            if bg:
+                return QtGui.QColor(bg)
+        except Exception:
+            pass
+        return QtGui.QColor(0, 0, 0)
+
+    def _get_candle_colors(self) -> tuple[QtGui.QColor, QtGui.QColor]:
+        try:
+            import json
+            path = "config/chart_ui.json"
+            if os.path.exists(path):
+                with open(path, 'r') as f:
+                    data = json.load(f)
+                    colors = data.get('colors', {})
+                    bull_hex = colors.get('candle_bull', '#00c800')
+                    bear_hex = colors.get('candle_bear', '#dc1e1e')
+                    return QtGui.QColor(bull_hex), QtGui.QColor(bear_hex)
+        except Exception:
+            pass
+        return QtGui.QColor(0, 200, 0), QtGui.QColor(220, 30, 30)
+
+    def update(self) -> None:
+        super().update()
+
+
+class LastCandleItem(pg.GraphicsObject):
+    def __init__(self, candle_series: CandleSeries):
+        super().__init__()
+        self._series = candle_series
+        self._timeframe = candle_series.base_interval
+        self._bounding_rect = QtCore.QRectF()
+
+    def set_timeframe(self, timeframe: int) -> None:
+        if self._timeframe != timeframe:
+            self._timeframe = timeframe
+            self.prepareGeometryChange()
+            self.update()
+
+    def boundingRect(self) -> QtCore.QRectF:
+        return self._bounding_rect
+
+    def paint(self, painter: QtGui.QPainter, option, widget) -> None:
+        current = self._series.current_resampled_candle(self._timeframe)
+        if current is None:
+            return
+
+        bucket, o, h, l, c, _ = current
+        if not all(math.isfinite(v) for v in (bucket, o, h, l, c)):
+            return
+
+        x = bucket
+        width = max(0.6 * float(self._timeframe), 1.0)
+        bull_color, bear_color = self._get_candle_colors()
+        bull_brush = QtGui.QBrush(bull_color)
+        bear_brush = QtGui.QBrush(bear_color)
+        wick_pen = QtGui.QPen(bull_color.lighter(120), 1)
+        body_pen = QtGui.QPen(bull_color.lighter(120), 1)
+
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, False)
+        painter.setPen(wick_pen)
+        painter.drawLine(QtCore.QPointF(x, l), QtCore.QPointF(x, h))
+
+        top = max(o, c)
+        bottom = min(o, c)
+        height = top - bottom
+        painter.setPen(body_pen)
+        painter.setBrush(bull_brush if c >= o else bear_brush)
+        if height < 1e-9:
+            painter.drawLine(QtCore.QPointF(x - width / 2.0, top), QtCore.QPointF(x + width / 2.0, top))
+        else:
+            rect = QtCore.QRectF(x - width / 2.0, top - height, width, height)
+            painter.drawRect(rect)
+
+        new_rect = QtCore.QRectF(x - width, l, width * 2.0, h - l)
+        if new_rect != self._bounding_rect:
+            self.prepareGeometryChange()
+            self._bounding_rect = new_rect
+
+    def _get_candle_colors(self) -> tuple[QtGui.QColor, QtGui.QColor]:
+        try:
+            import json
+            path = "config/chart_ui.json"
+            if os.path.exists(path):
+                with open(path, 'r') as f:
+                    data = json.load(f)
+                    colors = data.get('colors', {})
+                    bull_hex = colors.get('candle_bull', '#00c800')
+                    bear_hex = colors.get('candle_bear', '#dc1e1e')
+                    return QtGui.QColor(bull_hex), QtGui.QColor(bear_hex)
+        except Exception:
+            pass
+        return QtGui.QColor(0, 200, 0), QtGui.QColor(220, 30, 30)
+
+    def update(self) -> None:
+        self.prepareGeometryChange()
+        super().update()
+
+
 class PriceAxisItem(pg.AxisItem):
     """Custom right Y-axis that paints colored price labels for each visible exchange,
     directly on the axis area (outside the ViewBox). Width adjusts dynamically."""
@@ -863,6 +1358,33 @@ class TokenChart(QtWidgets.QMainWindow):
         self._ruler_end_marker.setZValue(1002)
         self._plot_widget.addItem(self._ruler_end_marker)
 
+        # Candle chart support
+        self._candle_series = CandleSeries(max_candles=50000)
+        self._candlestick_mode = False
+        self._candle_timeframes = [1, 5, 15, 30, 60, 300, 900, 1800, 3600, 14400, 86400]
+        self._candle_timeframe_index = 4
+        self._candles_history_item = HistoryCandlesItem(self._candle_series)
+        self._candles_history_item.setVisible(False)
+        self._candles_history_item.setZValue(15)
+        self._plot_widget.addItem(self._candles_history_item)
+        self._last_candle_item = LastCandleItem(self._candle_series)
+        self._last_candle_item.setVisible(False)
+        self._last_candle_item.setZValue(25)
+        self._plot_widget.addItem(self._last_candle_item)
+
+        self._last_candle_update_timer = QtCore.QTimer(self)
+        self._last_candle_update_timer.setInterval(100)
+        self._last_candle_update_timer.timeout.connect(lambda: self._last_candle_item.update() if self._candlestick_mode else None)
+        self._last_candle_update_timer.start()
+
+        self._chart_mode_button = pg.TextItem(anchor=(0, 1), html=self._chart_mode_html())
+        self._chart_mode_button.setZValue(102)
+        self._plot_widget.addItem(self._chart_mode_button, ignoreBounds=True)
+        self._timeframe_button = pg.TextItem(anchor=(0, 1), html=self._timeframe_html())
+        self._timeframe_button.setZValue(102)
+        self._timeframe_button.setVisible(False)
+        self._plot_widget.addItem(self._timeframe_button, ignoreBounds=True)
+
         # ✅ НОВОЕ: Данные для заголовка окна
         self._dex_liquidity: Optional[float] = None
         self._dex_volume: Optional[float] = None
@@ -941,6 +1463,8 @@ class TokenChart(QtWidgets.QMainWindow):
         # чтобы пропустить технические изменения масштаба при открытии окна.
         def enable_interaction_tracking():
             view_box.sigRangeChanged.connect(self._on_range_changed_by_user)
+            if hasattr(view_box, 'sigXRangeChanged'):
+                view_box.sigXRangeChanged.connect(self._on_candlestick_xrange_changed)
             self._initial_setup_done = True
             
         QtCore.QTimer.singleShot(1000, enable_interaction_tracking)
@@ -1031,6 +1555,123 @@ class TokenChart(QtWidgets.QMainWindow):
             f'width: 40px;'
             f'">{char}</div>'
         )
+
+    def _chart_mode_html(self) -> str:
+        active_text = "Свечи" if self._candlestick_mode else "Линия"
+        inactive_text = "Линия" if self._candlestick_mode else "Свечи"
+        active_color = "#66ff66" if self._candlestick_mode else "#ffffff"
+        inactive_color = "#aaaaaa" if self._candlestick_mode else "#66ff66"
+        return (
+            f'<div style="padding:4px 8px; background-color: rgba(20, 20, 20, 200); '
+            f'border: 1px solid rgba(255,255,255,0.15); border-radius: 6px; color: #ffffff; '
+            f'font-size: 10pt; font-family: Arial, sans-serif;">'
+            f'<span style="font-weight:bold; color:{active_color};">{active_text}</span>'
+            f' | <span style="color:{inactive_color};">{inactive_text}</span></div>'
+        )
+
+    def _timeframe_html(self) -> str:
+        timeframe = self._current_candle_timeframe()
+        label = self._format_timeframe_label(timeframe)
+        return (
+            f'<div style="padding:4px 8px; background-color: rgba(20, 20, 20, 200); '
+            f'border: 1px solid rgba(255,255,255,0.15); border-radius: 6px; color: #ffffff; '
+            f'font-size: 10pt; font-family: Arial, sans-serif;">TF: {label}</div>'
+        )
+
+    def _format_timeframe_label(self, seconds: int) -> str:
+        if seconds < 60:
+            return f"{seconds}s"
+        if seconds < 3600:
+            return f"{seconds // 60}m"
+        if seconds < 86400:
+            return f"{seconds // 3600}h"
+        return f"{seconds // 86400}d"
+
+    def _current_candle_timeframe(self) -> int:
+        return self._candle_timeframes[self._candle_timeframe_index]
+
+    def _layout_overlay_items(self) -> None:
+        try:
+            (x_left, x_right), (y_bottom, y_top) = self._plot_widget.viewRange()
+        except Exception:
+            return
+
+        x_span = x_right - x_left or 1.0
+        y_span = y_top - y_bottom or 1.0
+        margin_x = x_span * 0.02
+        margin_y = y_span * 0.02
+
+        self._chart_mode_button.setHtml(self._chart_mode_html())
+        self._chart_mode_button.setPos(x_left + margin_x, y_top - margin_y)
+        self._chart_mode_button.setVisible(True)
+
+        self._timeframe_button.setHtml(self._timeframe_html())
+        self._timeframe_button.setVisible(self._candlestick_mode)
+        self._timeframe_button.setPos(x_left + margin_x + 120, y_top - margin_y)
+
+    def _toggle_candlestick_mode(self) -> None:
+        self._candlestick_mode = not self._candlestick_mode
+        for key, curve in self._curves.items():
+            curve.curve.setVisible(not self._candlestick_mode and self._exchange_visibility.get(key, True))
+        self._candles_history_item.setVisible(self._candlestick_mode)
+        self._last_candle_item.setVisible(self._candlestick_mode)
+        self._timeframe_button.setVisible(self._candlestick_mode)
+        if self._candlestick_mode:
+            self._candles_history_item.set_timeframe(self._current_candle_timeframe())
+            self._candles_history_item.mark_dirty()
+            x_left, x_right = self._plot_widget.viewRange()[0]
+            self._candles_history_item.set_visible_range(x_left, x_right)
+            self._last_candle_item.set_timeframe(self._current_candle_timeframe())
+            self._last_candle_item.update()
+        self._chart_mode_button.setHtml(self._chart_mode_html())
+        self._timeframe_button.setHtml(self._timeframe_html())
+        self._update_view(self._last_timestamp, self._last_prices)
+
+    def _cycle_candle_timeframe(self) -> None:
+        self._candle_timeframe_index = (self._candle_timeframe_index + 1) % len(self._candle_timeframes)
+        timeframe = self._current_candle_timeframe()
+        self._candles_history_item.set_timeframe(timeframe)
+        self._candles_history_item.mark_dirty()
+        self._last_candle_item.set_timeframe(timeframe)
+        self._last_candle_item.update()
+        self._timeframe_button.setHtml(self._timeframe_html())
+        self._update_view(self._last_timestamp, self._last_prices)
+
+    def _on_candlestick_xrange_changed(self, view_box, range):
+        if not self._candlestick_mode:
+            return
+        try:
+            (x_left, x_right), _ = self._plot_widget.viewRange()
+            self._candles_history_item.set_visible_range(x_left, x_right)
+        except Exception:
+            pass
+
+    def _get_visible_candle_price_range(self, left: float, right: float) -> tuple[Optional[float], Optional[float]]:
+        timeframe = self._current_candle_timeframe()
+        ts, opens, highs, lows, closes, _ = self._candle_series.get_resampled(timeframe)
+        if ts.size == 0:
+            return None, None
+
+        start_idx = np.searchsorted(ts, left, side='left')
+        end_idx = np.searchsorted(ts, right, side='right')
+        if start_idx >= end_idx or start_idx >= ts.size:
+            return None, None
+
+        visible_low = lows[start_idx:end_idx]
+        visible_high = highs[start_idx:end_idx]
+        y_min = float(np.min(visible_low)) if visible_low.size > 0 else None
+        y_max = float(np.max(visible_high)) if visible_high.size > 0 else None
+
+        current = self._candle_series.current_resampled_candle(timeframe)
+        if current is not None:
+            bucket, _, _, low, high, _ = current
+            if left <= bucket <= right:
+                if y_min is None or low < y_min:
+                    y_min = low
+                if y_max is None or high > y_max:
+                    y_max = high
+
+        return y_min, y_max
 
     def _init_async_http(self) -> None:
         """Инициализация асинхронного HTTP клиента в отдельном потоке"""
@@ -1550,6 +2191,13 @@ class TokenChart(QtWidgets.QMainWindow):
         # Отключаем auto-scale когда пользователь меняет масштаб/позицию (ЛКМ/ПКМ)
         self._auto_scale_enabled = False
 
+        if self._candlestick_mode:
+            try:
+                (x_left, x_right), _ = self._plot_widget.viewRange()
+                self._candles_history_item.set_visible_range(x_left, x_right)
+            except Exception:
+                pass
+
         # ✅ ДИНАМИЧЕСКАЯ ИСТОРИЯ: Проверяем нужно ли подгрузить еще данных
         if not self._all_history_loaded and not self._is_loading_more and math.isfinite(self._earliest_timestamp):
             try:
@@ -1569,6 +2217,9 @@ class TokenChart(QtWidgets.QMainWindow):
         """Очистка всех данных графиков и сброс состояния."""
         for curve in self._curves.values():
             curve.clear()
+        self._candle_series.clear()
+        self._candles_history_item.clear()
+        self._last_candle_item.update()
         self._history_snapshots.clear()
         self._last_timestamp = 0.0
         self._last_prices.clear()
@@ -1728,7 +2379,14 @@ class TokenChart(QtWidgets.QMainWindow):
             curve = self._curves.get(ex_name)
             if curve:
                 curve.append(timestamp, price, redraw=False)
-        
+
+        candle_price = self._candle_series.select_price(prices)
+        if candle_price is not None:
+            closed_candle = self._candle_series.append_price(timestamp, candle_price)
+            if closed_candle:
+                self._candles_history_item.mark_dirty()
+            self._last_candle_item.update()
+
         if redraw:
             # Вместо мгновенной отрисовки ставим флаг для троттлера
             self._needs_redraw = True
@@ -1797,10 +2455,34 @@ class TokenChart(QtWidgets.QMainWindow):
                 
                 # Обновляем кэш последних цен
                 if curve.count > 0:
-                    last_val = curve.values[curve.count - 1]
-                    if ex not in self._last_prices or not is_lazy:
-                        self._last_prices[ex] = last_val
+                     last_val = curve.values[curve.count - 1]
+                     if ex not in self._last_prices or not is_lazy:
+                         self._last_prices[ex] = last_val
             
+            # Build candle history from merged exchange prices
+            merged_points = []
+            for ex, points in history_dict.items():
+                if not isinstance(points, list):
+                    continue
+                for point in points:
+                    if len(point) < 2:
+                        continue
+                    ts, price = point[0], point[1]
+                    if ts <= 1000000000 or not math.isfinite(price) or price <= 0:
+                        continue
+                    merged_points.append((float(ts), ex.lower(), float(price)))
+            if merged_points:
+                merged_points.sort(key=lambda item: item[0])
+                last_prices = {}
+                for ts, ex, price in merged_points:
+                    last_prices[ex] = price
+                    selected_price = self._candle_series.select_price(last_prices)
+                    if selected_price is not None:
+                        self._candle_series.append_price(ts, selected_price)
+                self._candle_series._close_current_bucket()
+                if self._candlestick_mode:
+                    self._candles_history_item.mark_dirty()
+
             # Заставляем график перерисоваться один раз после всей пачки истории
             self._needs_redraw = True
             
@@ -1866,31 +2548,35 @@ class TokenChart(QtWidgets.QMainWindow):
             
             self._plot_widget.setXRange(left, right, padding=0.0)
 
-            # ✅ ВЕКТОРНАЯ ОПТИМИЗАЦИЯ Y-диапазона
+            # ✅ ВЕКТОРНАЯ ИЛИ СВЕЧНАЯ ОПТИМИЗАЦИЯ Y-диапазона
             y_min = None
             y_max = None
-            for curve in self._curves.values():
-                if not curve.curve.isVisible() or curve.count == 0:
-                    continue
-                
-                # NumPy-массивы
-                ts = curve.timestamps[:curve.count]
-                vals = curve.values[:curve.count]
-                
-                # np.searchsorted в разы быстрее bisect
-                start_idx = np.searchsorted(ts, left)
-                end_idx = np.searchsorted(ts, right, side='right')
-                
-                if start_idx >= end_idx or start_idx >= curve.count:
-                    continue
-                
-                # Берем срез (это view, а не копия!)
-                visible_slice = vals[start_idx:end_idx]
-                if visible_slice.size > 0:
-                    local_min = visible_slice.min()
-                    local_max = visible_slice.max()
-                    y_min = local_min if y_min is None else min(y_min, local_min)
-                    y_max = local_max if y_max is None else max(y_max, local_max)
+ 
+            if self._candlestick_mode:
+                y_min, y_max = self._get_visible_candle_price_range(left, right)
+            else:
+                for curve in self._curves.values():
+                    if not curve.curve.isVisible() or curve.count == 0:
+                        continue
+                     
+                    # NumPy-массивы
+                    ts = curve.timestamps[:curve.count]
+                    vals = curve.values[:curve.count]
+                     
+                    # np.searchsorted в разы быстрее bisect
+                    start_idx = np.searchsorted(ts, left)
+                    end_idx = np.searchsorted(ts, right, side='right')
+                     
+                    if start_idx >= end_idx or start_idx >= curve.count:
+                        continue
+                     
+                    # Берем срез (это view, а не копия!)
+                    visible_slice = vals[start_idx:end_idx]
+                    if visible_slice.size > 0:
+                        local_min = visible_slice.min()
+                        local_max = visible_slice.max()
+                        y_min = local_min if y_min is None else min(y_min, local_min)
+                        y_max = local_max if y_max is None else max(y_max, local_max)
 
             if y_min is not None and y_max is not None:
                 if self._auto_fit_y:
@@ -2394,6 +3080,20 @@ class TokenChart(QtWidgets.QMainWindow):
                 return
         except Exception:
             return
+
+        # Handle click on chart control buttons
+        try:
+            scene_pos = event.scenePos()
+            if self._chart_mode_button.isVisible() and self._chart_mode_button.sceneBoundingRect().contains(scene_pos):
+                self._toggle_candlestick_mode()
+                event.accept()
+                return
+            if self._timeframe_button.isVisible() and self._timeframe_button.sceneBoundingRect().contains(scene_pos):
+                self._cycle_candle_timeframe()
+                event.accept()
+                return
+        except Exception:
+            pass
 
         # Проверяем двойной клик
         is_double_click = getattr(event, "double", lambda: False)()
